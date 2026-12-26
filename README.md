@@ -48,7 +48,7 @@ FrameLab 是一款为摄影爱好者准备的桌面软件：拖入照片，它�
 
 ## 🚀 直接使用（Windows）
 
-到本仓库的 Releases（或 `release/` 目录）下载：
+到本仓库的 [Releases 页面](https://github.com/zhenniupili-design/framelab/releases/latest) 下载：
 
 - `FrameLab-1.0.0-portable.exe` — 便携版，双击即用，不需要安装，可以直接发给朋友。
 - `FrameLab-1.0.0-setup.exe` — 安装版，会创建开始菜单和桌面快捷方式。
