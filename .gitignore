@@ -1,0 +1,9 @@
+node_modules/
+dist/
+release/
+release_*/
+dist_installer*/
+_selftest*/
+*.log
+.DS_Store
+Thumbs.db

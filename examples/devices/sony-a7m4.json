@@ -1,0 +1,57 @@
+{
+  "id": "sony-a7m4",
+  "brand": "Sony",
+  "model": "α7 IV",
+  "name": "SONY α7 IV",
+  "aliases": ["ILCE-7M4", "ILCE7M4", "A7M4", "A7 IV", "ALPHA 7 IV"],
+  "aspect": 1.66,
+  "radius": 0.086,
+  "topPlate": 0.098,
+  "schemaVersion": 1,
+  "defaultColorway": "black",
+  "palettes": {
+    "black": {
+      "body": "#0f1012",
+      "bodyHi": "#25282d",
+      "bodyLo": "#060708",
+      "top": "#2b2e33",
+      "topHi": "#50555d",
+      "topLo": "#14161a",
+      "rubber": "#0a0b0c",
+      "text": "rgba(224,229,236,0.70)",
+      "bezel": "#08090b",
+      "screenBg": "#040506"
+    },
+    "silver": {
+      "body": "#15161a",
+      "bodyHi": "#262a30",
+      "bodyLo": "#090a0c",
+      "top": "#c6cad0",
+      "topHi": "#f6f7f9",
+      "topLo": "#8d939b",
+      "rubber": "#0d0e10",
+      "text": "rgba(224,229,236,0.72)",
+      "bezel": "#0b0c0e",
+      "screenBg": "#050607"
+    }
+  },
+  "screen": { "x": 0.07, "y": 0.165, "w": 0.585, "h": 0.39 },
+  "bezel": { "x": 0.05, "y": 0.145, "w": 0.625, "h": 0.43 },
+  "evf": { "x": 0.04, "y": -0.03, "w": 0.2, "h": 0.175 },
+  "dials": [
+    { "cx": 0.815, "w": 0.16, "h": 0.085, "top": -0.05 },
+    { "cx": 0.64, "w": 0.12, "h": 0.065, "top": -0.032 }
+  ],
+  "grip": { "x": 0.958, "y": 0.09, "w": 0.065, "h": 0.47 },
+  "buttons": [
+    { "kind": "key", "x": 0.775, "y": 0.17, "w": 0.09, "h": 0.04, "r": 0.02, "label": "MENU" },
+    { "kind": "key", "x": 0.775, "y": 0.222, "w": 0.09, "h": 0.04, "r": 0.02, "label": "Fn" },
+    { "kind": "wheel", "cx": 0.836, "cy": 0.4 },
+    { "kind": "play", "x": 0.772, "y": 0.492, "w": 0.092, "h": 0.038, "r": 0.019 },
+    { "kind": "key", "x": 0.782, "y": 0.54, "w": 0.075, "h": 0.032, "r": 0.016, "label": "C3" }
+  ],
+  "marks": [
+    { "x": 0.29, "y": 0.066, "text": "SONY", "size": 0.019, "weight": 700, "spacing": 0.2, "color": "rgba(255,255,255,0.5)" },
+    { "x": 0.945, "y": 0.068, "text": "α7 IV", "size": 0.023, "weight": 600, "align": "right", "color": "rgba(255,255,255,0.5)" }
+  ]
+}
