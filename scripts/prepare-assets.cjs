@@ -15,7 +15,7 @@ const path = require('path');
 
 const GRAPHITE_SRC =
   process.env.GRAPHITE_SRC || 'C:/Users/ASUS/Downloads/Screenshot_2026-12-26-20-01-07-408_com.miui.gallery-edit.jpg';
-const LOGO_SRC = process.env.LOGO_SRC || 'C:/Users/ASUS/Desktop/360jietu20240904110018789-1.jpg';
+const LOGO_SRC = process.env.LOGO_SRC || 'C:/Users/ASUS/Downloads/360jietu20240904110018789-1.jpg';
 const OUT_DEV = path.join(__dirname, '..', 'src', 'assets', 'devices');
 const OUT_LOGO = path.join(__dirname, '..', 'src', 'assets', 'logos');
 
@@ -258,7 +258,7 @@ async function prepareLogo() {
   const rgba = Buffer.alloc(cw * ch * 4);
   for (let y = 0; y < ch; y++) {
     for (let x = 0; x < cw; x++) {
-      const si = (y + top) * W + (x + left) * C;
+      const si = ((y + top) * W + (x + left)) * C;
       const di = (y * cw + x) * 4;
       const r = out[si];
       const g = out[si + 1];
@@ -277,6 +277,16 @@ async function prepareLogo() {
   const outPath = path.join(OUT_LOGO, 'sony-logo.png');
   await sharp(rgba, { raw: { width: cw, height: ch, channels: 4 } }).png({ compressionLevel: 9 }).toFile(outPath);
   console.log('[logo] wrote', outPath, cw + 'x' + ch, 'bbox', left, top, right, bottom);
+  // 白色版本：同样的透明度，用于深色界面直接显示（不依赖 CSS invert）
+  const white = Buffer.from(rgba);
+  for (let i = 0; i < white.length; i += 4) {
+    white[i] = 255;
+    white[i + 1] = 255;
+    white[i + 2] = 255;
+  }
+  const whitePath = path.join(OUT_LOGO, 'sony-logo-white.png');
+  await sharp(white, { raw: { width: cw, height: ch, channels: 4 } }).png({ compressionLevel: 9 }).toFile(whitePath);
+  console.log('[logo] wrote', whitePath);
   return outPath;
 }
 

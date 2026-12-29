@@ -1,14 +1,37 @@
+import { useState } from 'react';
 import type { ReactNode, CSSProperties } from 'react';
-import { Check } from 'lucide-react';
+import { Check, ChevronDown } from 'lucide-react';
+
+const LS_SEC_PREFIX = 'framelab.sec.';
 
 export function Section({ title, hint, children }: { title: string; hint?: string; children: ReactNode }) {
+  const [open, setOpen] = useState<boolean>(() => {
+    try {
+      const v = localStorage.getItem(LS_SEC_PREFIX + title);
+      return v == null ? true : v === '1';
+    } catch (_) {
+      return true;
+    }
+  });
+  const toggle = () => {
+    setOpen((o) => {
+      const n = !o;
+      try {
+        localStorage.setItem(LS_SEC_PREFIX + title, n ? '1' : '0');
+      } catch (_) {}
+      return n;
+    });
+  };
   return (
-    <section className="sec">
-      <div className="sec-head">
+    <section className={`sec ${open ? '' : 'is-collapsed'}`}>
+      <button type="button" className="sec-head" onClick={toggle} aria-expanded={open} title={open ? '点击收起' : '点击展开'}>
         <h3>{title}</h3>
-        {hint ? <span className="sec-hint">{hint}</span> : null}
-      </div>
-      <div className="sec-body">{children}</div>
+        <span className="sec-head-right">
+          {hint ? <span className="sec-hint">{hint}</span> : null}
+          <ChevronDown size={14} className="sec-chev" />
+        </span>
+      </button>
+      {open ? <div className="sec-body">{children}</div> : null}
     </section>
   );
 }

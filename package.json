@@ -1,7 +1,7 @@
 {
   "name": "framelab",
   "productName": "FrameLab",
-  "version": "1.0.0",
+  "version": "1.0.3",
   "description": "FrameLab — 本地离线照片画框与相机参数排版工具（原图画质 · 无水印 · 无限制）",
   "author": "FrameLab Contributors",
   "license": "MIT",

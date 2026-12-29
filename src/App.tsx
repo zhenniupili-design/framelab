@@ -15,13 +15,12 @@ import {
   Type as TypeIcon,
   Upload,
   X,
-  ZoomIn,
-  ZoomOut,
-  Maximize2,
+  PanelLeft,
+  PanelRight,
 } from 'lucide-react';
 
 import { ACCENT_PRESETS, mergeSettings } from './core/types';
-import type { FrameSettings, LayoutId, LogoPos, PhotoMeta, FontKey } from './core/types';
+import type { FrameSettings, LayoutId, LogoPos, PhotoMeta, FontKey, ExtraKind } from './core/types';
 import { DEFAULT_SETTINGS } from './core/types';
 import { ensureFonts, FONT_OPTIONS } from './core/fonts';
 import { loadPhoto, nextId, readMeta } from './core/exif';
@@ -48,10 +47,14 @@ import {
   renderToCanvas,
   exportScale,
   resolveTexts,
+  freeExtraBox,
+  extraAspectFor,
+  resolveExtraKind,
 } from './core/render';
 import type { RenderEnv } from './core/render';
 import { ColorInline, ColorSwatches, FieldInput, Row, Section, Segmented, Slider, Switch } from './ui/controls';
 import sonyLogoUrl from './assets/logos/sony-logo.png';
+import sonyLogoWhiteUrl from './assets/logos/sony-logo-white.png';
 
 const LS_SETTINGS = 'framelab.settings.v1';
 const LS_LAST_TAB = 'framelab.tab.v1';
@@ -63,6 +66,7 @@ const LAYOUTS: { id: LayoutId; name: string; desc: string }[] = [
   { id: 'split', name: '上下分屏', desc: '照片在上 · 机身与参数在下' },
   { id: 'card', name: '拍立得卡片', desc: '留白卡片 · 手写感排版' },
   { id: 'minimal', name: '极简留白', desc: '满幅虚化 · 干净文字' },
+  { id: 'moments', name: '等大拼接', desc: '原图一块 · 机身一块 · 一样大' },
 ];
 
 const TABS: { id: Tab; name: string; icon: React.ReactNode }[] = [
@@ -74,7 +78,8 @@ const TABS: { id: Tab; name: string; icon: React.ReactNode }[] = [
 ];
 
 const LOGO_POS: { value: LogoPos; label: string }[] = [
-  { value: 'caption', label: '文案区（随文字对齐）' },
+  { value: 'caption', label: '文案旁（自动让位，不压字）' },
+  { value: 'free', label: '自由拖动（在预览里直接拖）' },
   { value: 'tl', label: '左上角' },
   { value: 'tr', label: '右上角' },
   { value: 'bl', label: '左下角' },
@@ -109,19 +114,32 @@ export default function App() {
   const [photos, setPhotos] = useState<Photo[]>([]);
   const [activeId, setActiveId] = useState<string>('');
   const [logo, setLogo] = useState<HTMLImageElement | null>(null);
+  const [extraImg, setExtraImg] = useState<HTMLImageElement | null>(null);
   const [exportInfo, setExportInfo] = useState<{ w: number; h: number } | null>(null);
   const [toast, setToast] = useState('');
   const [busy, setBusy] = useState<{ label: string; cur: number; total: number } | null>(null);
   const [dragging, setDragging] = useState(false);
   const [ready, setReady] = useState(false);
   const [devRev, setDevRev] = useState(0);
-  const [zoom, setZoom] = useState(1);
   const [fit, setFit] = useState({ w: 0, h: 0 });
+  const [geoSize, setGeoSize] = useState({ W: 0, H: 0 });
+  const [view, setView] = useState({ zoom: 1, x: 0, y: 0 });
+  const [panels, setPanels] = useState<{ side: boolean; insp: boolean }>(() => {
+    try {
+      const raw = localStorage.getItem('framelab.panels.v1');
+      if (raw) return JSON.parse(raw);
+    } catch (_) {}
+    return { side: true, insp: true };
+  });
 
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const shellRef = useRef<HTMLDivElement>(null);
+  const viewRef = useRef({ zoom: 1, x: 0, y: 0 });
+  const fitRef = useRef({ w: 0, h: 0 });
+  const geoRef = useRef({ W: 0, H: 0 });
   const fileRef = useRef<HTMLInputElement>(null);
   const logoFileRef = useRef<HTMLInputElement>(null);
+  const extraFileRef = useRef<HTMLInputElement>(null);
   const rafRef = useRef(0);
   const initRef = useRef(false);
 
@@ -138,6 +156,8 @@ export default function App() {
   activeRef.current = activePhoto;
   const logoRef = useRef<HTMLImageElement | null>(logo);
   logoRef.current = logo;
+  const extraRef = useRef<HTMLImageElement | null>(extraImg);
+  extraRef.current = extraImg;
 
   /* ------------------------------ 启动 ------------------------------ */
   useEffect(() => {
@@ -196,9 +216,21 @@ export default function App() {
     img.src = settings.logo.dataUrl;
   }, [settings.logo.dataUrl]);
 
+  /* --------------------------- 附加图片载入 --------------------------- */
+  useEffect(() => {
+    if (!settings.extra.imageUrl) {
+      setExtraImg(null);
+      return;
+    }
+    const img = new Image();
+    img.onload = () => setExtraImg(img);
+    img.onerror = () => setExtraImg(null);
+    img.src = settings.extra.imageUrl;
+  }, [settings.extra.imageUrl]);
+
   /* ------------------------------ 更新器 ------------------------------ */
   const upd = useCallback(
-    <K extends 'bg' | 'device' | 'caption' | 'effects' | 'logo' | 'export'>(key: K, v: Partial<FrameSettings[K]>) => {
+    <K extends 'bg' | 'device' | 'caption' | 'effects' | 'logo' | 'extra' | 'export'>(key: K, v: Partial<FrameSettings[K]>) => {
       setSettings((p) => ({ ...p, [key]: { ...(p[key] as object), ...v } }));
     },
     [],
@@ -207,39 +239,78 @@ export default function App() {
   const setAccent = useCallback((accent: string) => setSettings((p) => ({ ...p, accent })), []);
 
   /* ------------------------------ 渲染 ------------------------------ */
-  const buildEnv = useCallback((photo: Photo, s: FrameSettings, lg: HTMLImageElement | null): RenderEnv => {
-    return { image: photo.image, iw: photo.width, ih: photo.height, meta: photo.meta, settings: s, logo: lg };
+  const buildEnv = useCallback(
+    (photo: Photo, s: FrameSettings, lg: HTMLImageElement | null, ex?: HTMLImageElement | null): RenderEnv => {
+      return { image: photo.image, iw: photo.width, ih: photo.height, meta: photo.meta, settings: s, logo: lg, extraImage: ex ?? null };
+    },
+    [],
+  );
+
+  const clampView = useCallback((v: { zoom: number; x: number; y: number }, fw: number, fh: number) => {
+    const shell = shellRef.current;
+    if (!shell || !fw || !fh) return v;
+    const vw = shell.clientWidth;
+    const vh = shell.clientHeight;
+    const zoom = Math.min(6, Math.max(1, v.zoom));
+    const sw = fw * zoom;
+    const sh = fh * zoom;
+    let x = v.x;
+    let y = v.y;
+    // 图片比视口小 → 居中；比视口大 → 不许拖出边界（任意区域都能拖回来）
+    if (sw <= vw) x = (vw - sw) / 2;
+    else x = Math.min(0, Math.max(vw - sw, x));
+    if (sh <= vh) y = (vh - sh) / 2;
+    else y = Math.min(0, Math.max(vh - sh, y));
+    return { zoom, x, y };
   }, []);
+
+  const applyView = useCallback(
+    (v: { zoom: number; x: number; y: number }) => {
+      const c = clampView(v, fitRef.current.w, fitRef.current.h);
+      viewRef.current = c;
+      setView(c);
+    },
+    [clampView],
+  );
 
   const computeFit = useCallback(() => {
     const shell = shellRef.current;
     const cv = canvasRef.current;
     if (!shell || !cv || !cv.width) return;
-    const cw = shell.clientWidth;
-    const ch = shell.clientHeight;
-    if (cw < 20 || ch < 20) return;
-    const k = Math.min(cw / cv.width, ch / cv.height);
+    const vw = shell.clientWidth;
+    const vh = shell.clientHeight;
+    if (vw < 20 || vh < 20) return;
+    const PAD = 10;
+    const k = Math.min((vw - PAD * 2) / cv.width, (vh - PAD * 2) / cv.height);
     const w = Math.max(40, Math.floor(cv.width * k));
     const h = Math.max(40, Math.floor(cv.height * k));
+    fitRef.current = { w, h };
     setFit((prev) => (prev.w === w && prev.h === h ? prev : { w, h }));
-  }, []);
+    // 适应尺寸变化后让当前缩放/位置继续合法（100% 时自然回到居中）
+    const c = clampView(viewRef.current, w, h);
+    viewRef.current = c;
+    setView(c);
+  }, [clampView]);
 
   const renderPreview = useCallback(() => {
     const photo = activePhoto;
     const cv = canvasRef.current;
     if (!photo || !cv) return;
-    const env = buildEnv(photo, settings, logo);
+    const env = buildEnv(photo, settings, logo, extraImg);
     try {
       const res = renderToCanvas(env, { preview: true, canvas: cv });
       const s = exportScale(res.geo, env);
       setExportInfo({ w: Math.round(res.geo.W * s), h: Math.round(res.geo.H * s) });
+      const gsz = { W: res.geo.W, H: res.geo.H };
+      geoRef.current = gsz;
+      setGeoSize((prev) => (prev.W === gsz.W && prev.H === gsz.H ? prev : gsz));
       computeFit();
     } catch (err) {
       console.error('预览渲染失败', err);
     }
-  }, [activePhoto, settings, logo, buildEnv, computeFit]);
+  }, [activePhoto, settings, logo, extraImg, buildEnv, computeFit]);
 
-  /* 适配窗口尺寸：窗口缩放时重新计算预览的「适应大小」 */
+  /* 适配窗口尺寸：窗口/侧栏变化时重新计算「适应窗口」大小 */
   useEffect(() => {
     const shell = shellRef.current;
     if (!shell) return;
@@ -249,19 +320,141 @@ export default function App() {
     return () => ro.disconnect();
   }, [computeFit, ready]);
 
-  /* Ctrl + 滚轮缩放预览 */
+  /* 预览交互：滚轮以鼠标位置为中心缩放 · 放大后拖动平移 · 自由 Logo 拖动 · 双击复位 */
   useEffect(() => {
     const shell = shellRef.current;
     if (!shell) return;
-    const onWheel = (e: WheelEvent) => {
-      if (!e.ctrlKey && !e.metaKey) return;
-      e.preventDefault();
-      const dir = e.deltaY < 0 ? 1 : -1;
-      setZoom((z) => Math.min(4, Math.max(0.5, +(z + dir * 0.1).toFixed(2))));
+
+    const toDesign = (clientX: number, clientY: number) => {
+      const rect = shell.getBoundingClientRect();
+      const fw = fitRef.current.w;
+      const fh = fitRef.current.h;
+      const g = geoRef.current;
+      const cur = viewRef.current;
+      if (!fw || !fh || !g.W) return null;
+      const ux = ((clientX - rect.left - cur.x) / cur.zoom / fw) * g.W;
+      const uy = ((clientY - rect.top - cur.y) / cur.zoom / fh) * g.H;
+      return { ux, uy };
     };
+
+    const hitFreeExtra = (clientX: number, clientY: number) => {
+      const st = settingsRef.current;
+      const g = geoRef.current;
+      if (st.logo.pos !== 'free' || !g.W) return false;
+      if (resolveExtraKind(st) === 'none') return false;
+      const d = toDesign(clientX, clientY);
+      if (!d) return false;
+      const aspect = extraAspectFor(st, logoRef.current, extraRef.current);
+      const b = freeExtraBox(g.W, g.H, st, aspect);
+      const pad = Math.max(18, b.h * 0.25);
+      return Math.abs(d.ux - b.cx) <= b.w / 2 + pad && Math.abs(d.uy - b.cy) <= b.h / 2 + pad;
+    };
+
+    const onWheel = (e: WheelEvent) => {
+      e.preventDefault();
+      const fw = fitRef.current.w;
+      const fh = fitRef.current.h;
+      if (!fw || !fh) return;
+      const rect = shell.getBoundingClientRect();
+      const cx = e.clientX - rect.left;
+      const cy = e.clientY - rect.top;
+      const cur = viewRef.current;
+      let dy = e.deltaY;
+      if (e.deltaMode === 1) dy *= 32;
+      else if (e.deltaMode === 2) dy *= 400;
+      // 鼠标滚轮一格(约100) ≈ 放大 14% / 缩小 12%；触控板捏合(ctrlKey)更细
+      const sensitivity = e.ctrlKey ? 0.0095 : 0.00135;
+      let factor = Math.exp(-dy * sensitivity);
+      factor = Math.min(1.35, Math.max(0.74, factor));
+      const nz = Math.min(6, Math.max(1, cur.zoom * factor));
+      // 指针下的那个点缩放前后保持不动
+      const ux = (cx - cur.x) / cur.zoom;
+      const uy = (cy - cur.y) / cur.zoom;
+      applyView({ zoom: nz, x: cx - ux * nz, y: cy - uy * nz });
+    };
+
+    const onHover = (e: MouseEvent) => {
+      shell.classList.toggle('is-logo-hover', hitFreeExtra(e.clientX, e.clientY));
+    };
+
+    const onDown = (e: MouseEvent) => {
+      if (e.button !== 0) return;
+      // 1) 自由拖动模式下，按住附加块（Logo / 图片 / 文字）直接拖动摆位置
+      if (hitFreeExtra(e.clientX, e.clientY)) {
+        e.preventDefault();
+        shell.classList.add('is-panning');
+        const moveLogo = (ev: MouseEvent) => {
+          const d = toDesign(ev.clientX, ev.clientY);
+          const g = geoRef.current;
+          if (!d || !g.W) return;
+          const x = Math.min(0.98, Math.max(0.02, d.ux / g.W));
+          const y = Math.min(0.98, Math.max(0.02, d.uy / g.H));
+          setSettings((p) => ({
+            ...p,
+            logo: { ...p.logo, x: Math.round(x * 1000) / 1000, y: Math.round(y * 1000) / 1000 },
+          }));
+        };
+        const upLogo = () => {
+          shell.classList.remove('is-panning');
+          window.removeEventListener('mousemove', moveLogo);
+          window.removeEventListener('mouseup', upLogo);
+        };
+        window.addEventListener('mousemove', moveLogo);
+        window.addEventListener('mouseup', upLogo);
+        return;
+      }
+      // 2) 放大后按住拖动 = 平移画面
+      const cur = viewRef.current;
+      if (cur.zoom <= 1.001) return;
+      e.preventDefault();
+      const offX = e.clientX - cur.x;
+      const offY = e.clientY - cur.y;
+      shell.classList.add('is-panning');
+      const onMove = (ev: MouseEvent) => {
+        applyView({ zoom: viewRef.current.zoom, x: ev.clientX - offX, y: ev.clientY - offY });
+      };
+      const onUp = () => {
+        shell.classList.remove('is-panning');
+        window.removeEventListener('mousemove', onMove);
+        window.removeEventListener('mouseup', onUp);
+      };
+      window.addEventListener('mousemove', onMove);
+      window.addEventListener('mouseup', onUp);
+    };
+
+    const onDbl = (e: MouseEvent) => {
+      // 双击自由附加块：回到右下角默认位置；否则复位画面缩放
+      if (hitFreeExtra(e.clientX, e.clientY)) {
+        setSettings((p) => ({ ...p, logo: { ...p.logo, x: 0.86, y: 0.88 } }));
+        return;
+      }
+      applyView({ zoom: 1, x: 0, y: 0 });
+    };
+
     shell.addEventListener('wheel', onWheel, { passive: false });
-    return () => shell.removeEventListener('wheel', onWheel);
-  }, [ready]);
+    shell.addEventListener('mousedown', onDown);
+    shell.addEventListener('mousemove', onHover);
+    shell.addEventListener('dblclick', onDbl);
+    return () => {
+      shell.removeEventListener('wheel', onWheel);
+      shell.removeEventListener('mousedown', onDown);
+      shell.removeEventListener('mousemove', onHover);
+      shell.removeEventListener('dblclick', onDbl);
+      shell.classList.remove('is-logo-hover');
+    };
+  }, [ready, applyView]);
+
+  /* 换照片 / 换版式时复位到「适应窗口」 */
+  useEffect(() => {
+    applyView({ zoom: 1, x: 0, y: 0 });
+  }, [activeId, settings.layout, settings.orientation, settings.momentsPhotoFirst, applyView]);
+
+  /* 记住侧栏与设置栏的显隐 */
+  useEffect(() => {
+    try {
+      localStorage.setItem('framelab.panels.v1', JSON.stringify(panels));
+    } catch (_) {}
+  }, [panels]);
 
   useEffect(() => {
     if (!ready) return;
@@ -339,7 +532,7 @@ export default function App() {
     async (photo: Photo, dir: string | null): Promise<{ ok: boolean; msg: string }> => {
       await ensureFonts();
       const s = settingsRef.current;
-      const env = buildEnv(photo, s, logoRef.current);
+      const env = buildEnv(photo, s, logoRef.current, extraRef.current);
       const { blob, width, height } = await renderToBlob(env, s.export.format, s.export.quality);
       const name = buildFileName(s.export.namePattern, photo.name, s.export.format);
       const r = dir ? await saveIntoFolder(dir, name, blob) : await saveBlob(name, blob);
@@ -354,7 +547,7 @@ export default function App() {
     setBusy({ label: '正在渲染原图…', cur: 0, total: 1 });
     try {
       const s = settingsRef.current;
-      const env = buildEnv(activePhoto, s, logoRef.current);
+      const env = buildEnv(activePhoto, s, logoRef.current, extraRef.current);
       const { blob, width, height } = await renderToBlob(env, s.export.format, s.export.quality);
       const name = buildFileName(s.export.namePattern, activePhoto.name, s.export.format);
       const r = await saveBlob(name, blob);
@@ -444,6 +637,33 @@ export default function App() {
     }
   }, []);
 
+  /* 附加块：上传图片（签名 / 徽章 / 贴纸 / 另一张照片） */
+  const onExtraImageFile = useCallback(async (file: File) => {
+    try {
+      const url = URL.createObjectURL(file);
+      const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+        const im = new Image();
+        im.onload = () => resolve(im);
+        im.onerror = reject;
+        im.src = url;
+      });
+      const max = 1024;
+      const scale = Math.min(1, max / Math.max(img.naturalWidth || max, img.naturalHeight || max));
+      const w = Math.max(1, Math.round((img.naturalWidth || max) * scale));
+      const h = Math.max(1, Math.round((img.naturalHeight || max) * scale));
+      const c = document.createElement('canvas');
+      c.width = w;
+      c.height = h;
+      c.getContext('2d')!.drawImage(img, 0, 0, w, h);
+      const dataUrl = c.toDataURL('image/png');
+      URL.revokeObjectURL(url);
+      setSettings((p) => ({ ...p, extra: { ...p.extra, imageUrl: dataUrl, kind: 'image' } }));
+      showToast(setToast, '附加图片已添加');
+    } catch (err) {
+      showToast(setToast, '图片读取失败，请换一张 PNG / JPG');
+    }
+  }, []);
+
   /* ------------------------------ 自检钩子（研发用） ------------------------------ */
   useEffect(() => {
     const w = window as any;
@@ -458,6 +678,7 @@ export default function App() {
         meta: photo.meta,
         settings: settingsRef.current,
         logo: logoRef.current,
+        extraImage: extraRef.current,
       };
       const res = renderAtLongSide(env, 2600);
       return res.canvas.toDataURL('image/png');
@@ -466,7 +687,13 @@ export default function App() {
       const photo = activeRef.current;
       if (!photo) return null;
       await ensureFonts();
-      const cur = settingsRef.current;
+      // 自检截图用干净的基线设置（不受界面拖动测试留下的状态影响）
+      const rawCur = settingsRef.current;
+      const cur: FrameSettings = {
+        ...rawCur,
+        logo: { ...rawCur.logo, dataUrl: '', pos: 'caption', x: 0.86, y: 0.88, rotate: 0, size: 1, opacity: 0.92, mono: true },
+        extra: { ...rawCur.extra, kind: 'auto', imageUrl: '', text: '' },
+      };
       const mk = (over: Partial<FrameSettings>): FrameSettings => ({
         ...cur,
         ...over,
@@ -475,6 +702,7 @@ export default function App() {
         caption: { ...cur.caption, ...(over.caption || {}) },
         effects: { ...cur.effects, ...(over.effects || {}) },
         logo: { ...cur.logo, ...(over.logo || {}) },
+        extra: { ...cur.extra, ...(over.extra || {}) },
         export: { ...cur.export, ...(over.export || {}) },
       });
       const variants: [string, FrameSettings][] = [
@@ -512,6 +740,87 @@ export default function App() {
       } catch (err) {
         console.warn('竖图测试失败', err);
       }
+      // 新功能验证：内嵌 Logo / 文案旁 Logo / 自由 Logo / 竖版 / 上下拼接
+      try {
+        const loadImg = (src: string) =>
+          new Promise<HTMLImageElement>((resolve, reject) => {
+            const im = new Image();
+            im.onload = () => resolve(im);
+            im.onerror = reject;
+            im.src = src;
+          });
+        const logoImg = await loadImg(sonyLogoWhiteUrl);
+        const mkL = (over: Partial<FrameSettings>, logoOver: Record<string, unknown> = {}): FrameSettings => {
+          const base = mk(over);
+          return {
+            ...base,
+            logo: { ...base.logo, dataUrl: 'builtin', mono: true, ...logoOver } as FrameSettings['logo'],
+          };
+        };
+        const newShots: [string, FrameSettings][] = [
+          ['v9-moments', mkL({ layout: 'moments' })],
+          ['v9b-moments-first', mkL({ layout: 'moments', momentsPhotoFirst: true })],
+          ['v11-portrait-camera', mkL({ layout: 'camera', orientation: 'portrait' })],
+          ['v12-portrait-card', mkL({ layout: 'card', orientation: 'portrait' })],
+          ['v13-split-logo-side', mkL({ layout: 'split', orientation: 'landscape', caption: { ...cur.caption, modelMode: 'text' } as any }, { pos: 'caption' })],
+          ['v14-portrait-camera-left', mkL({ layout: 'camera', orientation: 'portrait', evfSide: 'left' })],
+          ['v15-logo-free', mkL({ layout: 'camera', orientation: 'landscape', extra: { kind: 'logo' } as any }, { pos: 'free', x: 0.22, y: 0.12, rotate: -12 })],
+          ['v16-minimal-logo-inline', mkL({ layout: 'minimal', orientation: 'landscape' })],
+          ['v17-extra-text', mkL({
+            layout: 'camera',
+            orientation: 'landscape',
+            caption: { ...cur.caption, modelMode: 'text' } as any,
+            extra: { kind: 'text', text: 'Shot with my α6000\n杭州 · 西湖 2026.12' } as any,
+          }, { pos: 'caption' })],
+          ['v18-extra-image', mkL({
+            layout: 'camera',
+            orientation: 'landscape',
+            caption: { ...cur.caption, modelMode: 'text' } as any,
+            extra: { kind: 'image', imageUrl: 'builtin', imageRadius: 24 } as any,
+          }, { pos: 'caption', size: 0.7 })],
+          ['v17b-extra-text-free', mkL({
+            layout: 'minimal',
+            orientation: 'landscape',
+            extra: { kind: 'text', text: 'Shot by\nNING', textFont: 'serif', textSize: 1.3, textAlign: 'center' } as any,
+          }, { pos: 'free', x: 0.16, y: 0.16 })],
+        ];
+        for (const [name, sv] of newShots) {
+          const env2: RenderEnv = { image: photo.image, iw: photo.width, ih: photo.height, meta: photo.meta, settings: sv, logo: logoImg, extraImage: logoImg };
+          const res2 = renderAtLongSide(env2, 1100);
+          out[name] = res2.canvas.toDataURL('image/png');
+        }
+        // 竖拍照片：拼接（左右两块等大）+ 自动竖版 + 屏幕铺满/完整对比
+        try {
+          const vc = document.createElement('canvas');
+          vc.width = 1600;
+          vc.height = 2400;
+          const vg = vc.getContext('2d')!;
+          const sw2 = photo.height * (1600 / 2400);
+          vg.drawImage(photo.image as CanvasImageSource, (photo.width - sw2) / 2, 0, sw2, photo.height, 0, 0, 1600, 2400);
+          const vEnv = (sv: FrameSettings): RenderEnv => ({ image: vc, iw: 1600, ih: 2400, meta: photo.meta, settings: sv, logo: logoImg, extraImage: logoImg });
+          const vShots: [string, FrameSettings][] = [
+            ['v19-moments-portrait-photo', mkL({ layout: 'moments' })],
+            ['v20-moments-portrait-first', mkL({ layout: 'moments', momentsPhotoFirst: true })],
+            ['v21-auto-portrait', mkL({ layout: 'camera', orientation: 'auto' })],
+            ['v22-moments-portrait-nocap', mkL({ layout: 'moments', caption: { ...cur.caption, show: false } as any })],
+          ];
+          for (const [name, sv] of vShots) {
+            out[name] = renderAtLongSide(vEnv(sv), 1100).canvas.toDataURL('image/png');
+          }
+        } catch (err) {
+          console.warn('竖图拼接自检失败', err);
+        }
+        try {
+          const c1 = mk({ layout: 'camera', orientation: 'landscape', device: { screenFit: 'cover' } as any });
+          const c2 = mk({ layout: 'camera', orientation: 'landscape', device: { screenFit: 'contain' } as any });
+          out['v23-screen-cover'] = renderAtLongSide({ image: photo.image, iw: photo.width, ih: photo.height, meta: photo.meta, settings: c1, logo: logoImg }, 1100).canvas.toDataURL('image/png');
+          out['v24-screen-contain'] = renderAtLongSide({ image: photo.image, iw: photo.width, ih: photo.height, meta: photo.meta, settings: c2, logo: logoImg }, 1100).canvas.toDataURL('image/png');
+        } catch (err) {
+          console.warn('屏幕填充自检失败', err);
+        }
+      } catch (err) {
+        console.warn('新功能自检截图失败', err);
+      }
       return out;
     };
   }, []);
@@ -521,6 +830,8 @@ export default function App() {
     const meta: PhotoMeta = activePhoto?.meta || {};
     return resolveTexts(meta, settings);
   }, [activePhoto, settings]);
+
+  const extraResolved = resolveExtraKind(settings);
 
   const metaBadges = useMemo(() => {
     const m = activePhoto?.meta;
@@ -537,7 +848,7 @@ export default function App() {
       <header className="topbar">
         <div className="brand">
           <div className="brand-mark logo-mark">
-            <img src={sonyLogoUrl} alt="SONY" draggable={false} />
+            <img src={sonyLogoWhiteUrl} alt="SONY" draggable={false} />
           </div>
           <div className="brand-text">
             <strong>FrameLab</strong>
@@ -551,6 +862,24 @@ export default function App() {
           <span className="pill">不限张数</span>
         </div>
         <div className="topbar-right">
+          <div className="panel-toggles">
+            <button
+              type="button"
+              className={`btn ghost icon-toggle ${panels.side ? 'is-on' : ''}`}
+              title={panels.side ? '隐藏照片栏（给预览腾地方）' : '显示照片栏'}
+              onClick={() => setPanels((p) => ({ ...p, side: !p.side }))}
+            >
+              <PanelLeft size={16} />
+            </button>
+            <button
+              type="button"
+              className={`btn ghost icon-toggle ${panels.insp ? 'is-on' : ''}`}
+              title={panels.insp ? '隐藏设置栏（给预览腾地方）' : '显示设置栏'}
+              onClick={() => setPanels((p) => ({ ...p, insp: !p.insp }))}
+            >
+              <PanelRight size={16} />
+            </button>
+          </div>
           <button type="button" className="btn ghost" onClick={loadSample}>
             <Sparkles size={15} /> 示例照片
           </button>
@@ -560,7 +889,7 @@ export default function App() {
         </div>
       </header>
 
-      <div className="workspace">
+      <div className={`workspace ${panels.side ? '' : 'hide-sidebar'} ${panels.insp ? '' : 'hide-inspector'}`}>
         {/* ------------------------------ 左：照片列表 ------------------------------ */}
         <aside className="sidebar">
           <div className="side-head">
@@ -636,12 +965,18 @@ export default function App() {
         >
           <div className="stage-inner">
             <div className="canvas-glow" />
-            <div className={`canvas-shell ${zoom > 1.001 ? 'is-zoomed' : ''}`} ref={shellRef}>
+            <div className={`canvas-shell ${view.zoom > 1.001 ? 'is-zoomed' : ''}`} ref={shellRef}>
               <canvas
                 ref={canvasRef}
                 className="preview-canvas"
-                style={fit.w ? { width: Math.round(fit.w * zoom), height: Math.round(fit.h * zoom) } : undefined}
+                style={
+                  fit.w
+                    ? { width: fit.w, height: fit.h, transform: `translate(${view.x}px, ${view.y}px) scale(${view.zoom})` }
+                    : { visibility: 'hidden' }
+                }
               />
+              {fit.w ? <div className="zoom-hint">滚轮缩放 · 按住拖动平移 · 双击复位</div> : null}
+              {view.zoom > 1.001 ? <div className="zoom-badge">{Math.round(view.zoom * 100)}%</div> : null}
             </div>
             {dragging ? (
               <div className="drop-veil">
@@ -664,21 +999,6 @@ export default function App() {
               ))}
             </div>
             <div className="stage-info">
-              <div className="zoom-ctl" title="Ctrl + 滚轮也可缩放">
-                <button type="button" className="zbtn" title="缩小" onClick={() => setZoom((z) => Math.max(0.5, +(z - 0.25).toFixed(2)))}>
-                  <ZoomOut size={14} />
-                </button>
-                <button type="button" className="zval" title="点击恢复 100%（适应窗口）" onClick={() => setZoom(1)}>
-                  {Math.round(zoom * 100)}%
-                </button>
-                <button type="button" className="zbtn" title="放大" onClick={() => setZoom((z) => Math.min(4, +(z + 0.25).toFixed(2)))}>
-                  <ZoomIn size={14} />
-                </button>
-                <button type="button" className="zbtn wide" title="适应窗口" onClick={() => setZoom(1)}>
-                  <Maximize2 size={13} />
-                  <span>适应</span>
-                </button>
-              </div>
               {exportInfo ? (
                 <span className="stage-dim">
                   输出 {exportInfo.w} × {exportInfo.h}
@@ -716,7 +1036,82 @@ export default function App() {
           <div className="panel-scroll">
             {tab === 'layout' ? (
               <>
-                <Section title="画框版式" hint="竖图会自动切到侧边排布">
+                {(() => {
+                  const photoLandscape = activePhoto ? activePhoto.width >= activePhoto.height : true;
+                  const isMoments = settings.layout === 'moments';
+                  const effPortrait =
+                    !isMoments &&
+                    (settings.orientation === 'portrait' || (settings.orientation === 'auto' && !photoLandscape));
+                  const evfNeeded = (settings.layout === 'camera' && effPortrait) || (isMoments && !photoLandscape);
+                  return (
+                    <>
+                      <Section title="画幅方向" hint={isMoments ? '拼接版式自动决定' : '自动 = 跟着原图横竖走'}>
+                        {isMoments ? (
+                          <p className="hint-text">
+                            当前是「拼接」版式：画幅不用选，由原图决定——横图分成上下两块，竖图分成左右两块；每块都和原图一样大，一块原图、一块机身。
+                          </p>
+                        ) : (
+                          <>
+                            <Segmented
+                              value={settings.orientation}
+                              options={[
+                                { value: 'auto', label: '自动' },
+                                { value: 'landscape', label: '横版' },
+                                { value: 'portrait', label: '竖版' },
+                              ]}
+                              onChange={(v) => setSettings((p) => ({ ...p, orientation: v as FrameSettings['orientation'] }))}
+                            />
+                            <p className="hint-text">
+                              {settings.orientation === 'auto'
+                                ? '自动：横拍照片出横版成片，竖拍照片出竖版成片（竖版会把机身旋转 90° 竖放，屏幕也变成竖向，正适合竖拍照片）。'
+                                : settings.orientation === 'portrait'
+                                  ? '竖版成片（1200 宽）：机身旋转 90° 竖放，屏幕变成竖向，正适合竖拍照片。'
+                                  : '横版成片（1600 宽）：相机画框遇到竖拍照片会自动切到侧边排布。'}
+                            </p>
+                          </>
+                        )}
+                        {evfNeeded ? (
+                          <Row label="取景器位置">
+                            <Segmented
+                              value={settings.evfSide}
+                              options={[
+                                { value: 'right', label: '在右' },
+                                { value: 'left', label: '在左' },
+                              ]}
+                              onChange={(v) => setSettings((p) => ({ ...p, evfSide: v as FrameSettings['evfSide'] }))}
+                            />
+                          </Row>
+                        ) : null}
+                      </Section>
+                      {isMoments ? (
+                        <Section title="原图位置" hint="两块一样大，只是换边">
+                          <Segmented
+                            value={settings.momentsPhotoFirst ? 'first' : 'last'}
+                            options={
+                              photoLandscape
+                                ? [
+                                    { value: 'last', label: '原图在下' },
+                                    { value: 'first', label: '原图在上' },
+                                  ]
+                                : [
+                                    { value: 'last', label: '原图在右' },
+                                    { value: 'first', label: '原图在左' },
+                                  ]
+                            }
+                            onChange={(v) => setSettings((p) => ({ ...p, momentsPhotoFirst: v === 'first' }))}
+                          />
+                          <p className="hint-text">
+                            {photoLandscape
+                              ? '横图 → 上下两块：机身块 + 原图块，两块同宽同高，原图完整显示不裁切。'
+                              : '竖图 → 左右两块：机身块 + 原图块，两块同宽同高，原图完整显示不裁切。'}
+                          </p>
+                        </Section>
+                      ) : null}
+                    </>
+                  );
+                })()}
+                <Section title="画框版式" hint="共 5 种 · 拼接版式两块等大">
+
                   <div className="layout-grid">
                     {LAYOUTS.map((l) => (
                       <button
@@ -868,6 +1263,20 @@ export default function App() {
 
             {tab === 'text' ? (
               <>
+                <Section title="机型行样式" hint="把机型名里的品牌词换成 Logo">
+                  <Segmented
+                    value={settings.caption.modelMode}
+                    options={[
+                      { value: 'text', label: '纯文字' },
+                      { value: 'logo', label: 'Logo + 型号' },
+                      { value: 'logoOnly', label: '仅 Logo' },
+                    ]}
+                    onChange={(v) => upd('caption', { modelMode: v as FrameSettings['caption']['modelMode'] })}
+                  />
+                  <p className="hint-text">
+                    「Logo + 型号」会把机型行里的品牌词（SONY）换成你自己的 Logo，后面接型号（α6000）；没上传 Logo 时自动回退成纯文字。
+                  </p>
+                </Section>
                 <Section title="文案内容" hint="留空 = 自动读取 EXIF">
                   <div className="trows">
                     <CaptionRow
@@ -940,60 +1349,186 @@ export default function App() {
                     <ColorInline value={settings.caption.color} onChange={(v) => upd('caption', { color: v })} />
                   </Row>
                 </Section>
-                <Section title="Logo / 署名图形">
-                  <input
-                    ref={logoFileRef}
-                    type="file"
-                    accept="image/png,image/svg+xml,image/webp,image/jpeg"
-                    hidden
-                    onChange={(e) => {
-                      const f = e.target.files?.[0];
-                      if (f) onLogoFile(f);
-                      e.currentTarget.value = '';
-                    }}
-                  />
-                  {settings.logo.dataUrl ? (
-                    <div className="logo-preview">
-                      <div className="logo-thumb">
-                        <img src={settings.logo.dataUrl} alt="logo" />
-                      </div>
-                      <div className="logo-actions">
-                        <button type="button" className="btn ghost sm" onClick={() => logoFileRef.current?.click()}>
-                          更换
-                        </button>
-                        <button type="button" className="btn ghost sm danger" onClick={() => upd('logo', { dataUrl: '' })}>
-                          <Trash2 size={13} /> 移除
-                        </button>
-                      </div>
-                    </div>
-                  ) : (
-                    <button type="button" className="btn ghost block" onClick={() => logoFileRef.current?.click()}>
-                      <Upload size={14} /> 选择 PNG / SVG 图片
-                    </button>
-                  )}
-                  <button type="button" className="btn ghost block logo-builtin" onClick={applyBuiltinLogo} title="已去除水印，白色跟随文字颜色">
-                    <span className="logo-builtin-tile">
-                      <img src={sonyLogoUrl} alt="SONY" />
-                    </span>
-                    使用内置 SONY 标志
-                  </button>
-                  <div className="stack">
-                    <Slider label="Logo 尺寸" value={settings.logo.size} min={0.5} max={2} step={0.05} onChange={(v) => upd('logo', { size: v })} display={`×${settings.logo.size.toFixed(2)}`} />
-                    <Slider label="不透明度" value={Math.round(settings.logo.opacity * 100)} min={10} max={100} onChange={(v) => upd('logo', { opacity: v / 100 })} display={`${Math.round(settings.logo.opacity * 100)}%`} />
-                  </div>
-                  <Row label="位置">
-                    <select className="select" value={settings.logo.pos} onChange={(e) => upd('logo', { pos: e.target.value as LogoPos })}>
-                      {LOGO_POS.map((o) => (
-                        <option key={o.value} value={o.value}>
-                          {o.label}
-                        </option>
-                      ))}
-                    </select>
+                <Section title="附加块" hint="机身旁：Logo / 图片 / 文字">
+                  <Row label="内容">
+                    <Segmented
+                      value={settings.extra.kind}
+                      options={[
+                        { value: 'auto', label: '自动' },
+                        { value: 'logo', label: 'Logo' },
+                        { value: 'image', label: '图片' },
+                        { value: 'text', label: '文字' },
+                        { value: 'none', label: '不放' },
+                      ]}
+                      onChange={(v) => upd('extra', { kind: v as ExtraKind })}
+                    />
                   </Row>
-                  <div className="switch-row">
-                    <span>单色（跟随文字颜色）</span>
-                    <Switch checked={settings.logo.mono} onChange={(v) => upd('logo', { mono: v })} label="单色" />
-                  </div>
+                  <p className="hint-text">
+                    自动：机型行已带 Logo 时这里自动隐藏不重复；机型行是纯文字时这里显示 Logo。也可以手动选「图片」「文字」或「不放」。
+                  </p>
+                  {settings.extra.kind === 'auto' &&
+                  settings.logo.dataUrl &&
+                  settings.caption.showModel &&
+                  settings.caption.modelMode !== 'text' ? (
+                    <p className="hint-text">现在机型行已经内嵌 Logo，所以附加块自动隐藏了；想在这里放图片或写字，把上面的「内容」改成 图片 / 文字 即可。</p>
+                  ) : null}
+
+                  {settings.extra.kind === 'auto' || settings.extra.kind === 'logo' ? (
+                    <>
+                      <input
+                        ref={logoFileRef}
+                        type="file"
+                        accept="image/png,image/svg+xml,image/webp,image/jpeg"
+                        hidden
+                        onChange={(e) => {
+                          const f = e.target.files?.[0];
+                          if (f) onLogoFile(f);
+                          e.currentTarget.value = '';
+                        }}
+                      />
+                      {settings.logo.dataUrl ? (
+                        <div className="logo-preview">
+                          <div className="logo-thumb">
+                            <img src={settings.logo.dataUrl} alt="logo" />
+                          </div>
+                          <div className="logo-actions">
+                            <button type="button" className="btn ghost sm" onClick={() => logoFileRef.current?.click()}>
+                              更换
+                            </button>
+                            <button type="button" className="btn ghost sm danger" onClick={() => upd('logo', { dataUrl: '' })}>
+                              <Trash2 size={13} /> 移除
+                            </button>
+                          </div>
+                        </div>
+                      ) : (
+                        <button type="button" className="btn ghost block" onClick={() => logoFileRef.current?.click()}>
+                          <Upload size={14} /> 选择 PNG / SVG 图片
+                        </button>
+                      )}
+                      <button type="button" className="btn ghost block logo-builtin" onClick={applyBuiltinLogo} title="已去除水印，白色跟随文字颜色">
+                        <span className="logo-builtin-tile">
+                          <img src={sonyLogoWhiteUrl} alt="SONY" />
+                        </span>
+                        使用内置 SONY 标志
+                      </button>
+                    </>
+                  ) : null}
+
+                  {settings.extra.kind === 'image' ? (
+                    <>
+                      <input
+                        ref={extraFileRef}
+                        type="file"
+                        accept="image/png,image/jpeg,image/webp,image/svg+xml"
+                        hidden
+                        onChange={(e) => {
+                          const f = e.target.files?.[0];
+                          if (f) onExtraImageFile(f);
+                          e.currentTarget.value = '';
+                        }}
+                      />
+                      {settings.extra.imageUrl ? (
+                        <div className="logo-preview">
+                          <div className="logo-thumb">
+                            <img src={settings.extra.imageUrl} alt="附加图片" />
+                          </div>
+                          <div className="logo-actions">
+                            <button type="button" className="btn ghost sm" onClick={() => extraFileRef.current?.click()}>
+                              更换
+                            </button>
+                            <button type="button" className="btn ghost sm danger" onClick={() => upd('extra', { imageUrl: '' })}>
+                              <Trash2 size={13} /> 移除
+                            </button>
+                          </div>
+                        </div>
+                      ) : (
+                        <button type="button" className="btn ghost block" onClick={() => extraFileRef.current?.click()}>
+                          <Upload size={14} /> 选择图片（签名 / 徽章 / 贴纸…）
+                        </button>
+                      )}
+                      <Slider label="图片圆角" value={settings.extra.imageRadius} min={0} max={50} onChange={(v) => upd('extra', { imageRadius: v })} display={`${settings.extra.imageRadius}%`} />
+                    </>
+                  ) : null}
+
+                  {settings.extra.kind === 'text' ? (
+                    <>
+                      <textarea
+                        className="txt area"
+                        rows={3}
+                        value={settings.extra.text}
+                        placeholder={'第一行，例如：Shot by …\n第二行，可以写地点或一句话'}
+                        onChange={(e) => upd('extra', { text: e.target.value })}
+                        spellCheck={false}
+                      />
+                      <Row label="字体">
+                        <select className="select" value={settings.extra.textFont} onChange={(e) => upd('extra', { textFont: e.target.value as FontKey })}>
+                          {FONT_OPTIONS.map((f) => (
+                            <option key={f.key} value={f.key}>
+                              {f.label} · {f.sample}
+                            </option>
+                          ))}
+                        </select>
+                      </Row>
+                      <div className="stack">
+                        <Slider label="文字大小" value={settings.extra.textSize} min={0.4} max={2.4} step={0.05} onChange={(v) => upd('extra', { textSize: v })} display={`×${settings.extra.textSize.toFixed(2)}`} />
+                        <Slider label="字重" value={settings.extra.textWeight} min={400} max={800} step={100} onChange={(v) => upd('extra', { textWeight: v })} display={`${settings.extra.textWeight}`} />
+                        <Slider label="字距" value={settings.extra.textSpacing * 100} min={-2} max={20} step={0.5} onChange={(v) => upd('extra', { textSpacing: v / 100 })} display={`${(settings.extra.textSpacing * 100).toFixed(1)}%`} />
+                        <Slider label="行高" value={settings.extra.textLineHeight} min={1.1} max={1.9} step={0.02} onChange={(v) => upd('extra', { textLineHeight: v })} display={settings.extra.textLineHeight.toFixed(2)} />
+                      </div>
+                      <Row label="文字颜色">
+                        <ColorInline value={settings.extra.textColor} onChange={(v) => upd('extra', { textColor: v })} />
+                      </Row>
+                      <Row label="对齐">
+                        <Segmented
+                          value={settings.extra.textAlign}
+                          options={[
+                            { value: 'left', label: '左' },
+                            { value: 'center', label: '中' },
+                            { value: 'right', label: '右' },
+                          ]}
+                          onChange={(v) => upd('extra', { textAlign: v as FrameSettings['extra']['textAlign'] })}
+                        />
+                      </Row>
+                    </>
+                  ) : null}
+
+                  {extraResolved !== 'none' ? (
+                    <>
+                      <div className="stack">
+                        {extraResolved !== 'text' ? (
+                          <Slider
+                            label={extraResolved === 'image' ? '图片大小' : 'Logo 尺寸'}
+                            value={settings.logo.size}
+                            min={0.3}
+                            max={3.5}
+                            step={0.05}
+                            onChange={(v) => upd('logo', { size: v })}
+                            display={`×${settings.logo.size.toFixed(2)}`}
+                          />
+                        ) : null}
+                        <Slider label="角度微调" value={settings.logo.rotate} min={-30} max={30} step={1} onChange={(v) => upd('logo', { rotate: v })} display={`${settings.logo.rotate}°`} />
+                        <Slider label="不透明度" value={Math.round(settings.logo.opacity * 100)} min={10} max={100} onChange={(v) => upd('logo', { opacity: v / 100 })} display={`${Math.round(settings.logo.opacity * 100)}%`} />
+                      </div>
+                      <Row label="位置">
+                        <select className="select" value={settings.logo.pos} onChange={(e) => upd('logo', { pos: e.target.value as LogoPos })}>
+                          {LOGO_POS.map((o) => (
+                            <option key={o.value} value={o.value}>
+                              {o.label}
+                            </option>
+                          ))}
+                        </select>
+                      </Row>
+                      {settings.logo.pos === 'free' ? (
+                        <p className="hint-text">在预览画面里直接按住它拖动摆位置（不会拖出画面）；双击它回到右下角默认位置。</p>
+                      ) : null}
+                      {extraResolved === 'logo' ? (
+                        <div className="switch-row">
+                          <span>单色（跟随文字颜色）</span>
+                          <Switch checked={settings.logo.mono} onChange={(v) => upd('logo', { mono: v })} label="单色" />
+                        </div>
+                      ) : null}
+                    </>
+                  ) : null}
                 </Section>
               </>
             ) : null}
@@ -1203,6 +1738,20 @@ function LayoutGlyph({ kind }: { kind: LayoutId }) {
           <rect x="36" y="44" width="20" height="3" rx="1.5" fill={ac} />
           <rect x="26" y="51" width="40" height="2.6" rx="1.3" fill="rgba(255,255,255,0.3)" />
           <rect x="32" y="57" width="28" height="2.4" rx="1.2" fill="rgba(255,255,255,0.16)" />
+        </>
+      ) : null}
+      {kind === 'moments' ? (
+        <>
+          {/* 两块等大：上=机身块（左机身右文字），下=原图块 */}
+          <rect x="14" y="3" width="64" height="28" rx="2.5" fill="rgba(255,255,255,0.06)" stroke="rgba(255,255,255,0.16)" />
+          <rect x="18" y="9" width="24" height="16" rx="2.5" fill="rgba(255,255,255,0.1)" stroke="rgba(255,255,255,0.2)" />
+          <rect x="22" y="12" width="12" height="10" rx="1" fill={ac} opacity="0.6" />
+          <rect x="47" y="10" width="10" height="2.4" rx="1.2" fill={ac} />
+          <rect x="47" y="15" width="25" height="2.8" rx="1.4" fill="rgba(255,255,255,0.4)" />
+          <rect x="47" y="20.5" width="18" height="2.4" rx="1.2" fill="rgba(255,255,255,0.2)" />
+          <rect x="14" y="35" width="64" height="28" rx="2.5" fill="rgba(255,255,255,0.12)" stroke="rgba(255,255,255,0.16)" />
+          <circle cx="32" cy="45" r="4" fill="rgba(255,255,255,0.16)" />
+          <path d="M20 58 L32 48 L41 55 L50 50 L72 58 Z" fill="rgba(255,255,255,0.14)" />
         </>
       ) : null}
     </svg>
